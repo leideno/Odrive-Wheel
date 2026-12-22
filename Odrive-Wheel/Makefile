@@ -301,12 +301,13 @@ INCLUDES = \
   -I$(FIBRE_DIR)/include
 
 # --- Optimization ------------------------------------------------------------
-OPT ?= -O2
+OPT ?= -O3
 
 # --- Flags -------------------------------------------------------------------
 COMMON_FLAGS = $(MCU) $(DEFS) $(INCLUDES) $(OPT) \
                -Wall -fdata-sections -ffunction-sections -g -gdwarf-2 \
-               -ffast-math -fno-finite-math-only -fno-math-errno
+               -ffast-math -fno-finite-math-only -fno-math-errno \
+               -freciprocal-math -fsingle-precision-constant
 
 CFLAGS   = $(COMMON_FLAGS) -std=gnu11 -MMD -MP -MF"$(@:%.o=%.d)"
 CXXFLAGS = $(COMMON_FLAGS) -std=gnu++17 -Wno-register -fno-use-cxa-atexit -MMD -MP -MF"$(@:%.o=%.d)"

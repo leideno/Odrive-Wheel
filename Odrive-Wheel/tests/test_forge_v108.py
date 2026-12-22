@@ -73,7 +73,12 @@ bool tud_hid_report(uint8_t,const void*,uint16_t) { return true; }
 static float testPos=0, testVel=0, testTorque=0;
 float odrive_bridge_get_pos_turns() { return testPos; }
 float odrive_bridge_get_vel_estimate() { return testVel; }
+void odrive_bridge_get_motion_snapshot(float* position, float* velocity) {
+  if (position) *position=testPos;
+  if (velocity) *velocity=testVel;
+}
 void odrive_bridge_set_input_torque(float value) { testTorque=value; }
+float our_arm_sin_f32(float value) { return std::sin(value); }
 static uint32_t s_diag_set_eff_torque=0;
 static int32_t s_diag_last_torque_int32=0;
 '''
@@ -85,6 +90,7 @@ def source():
     for name in ['Filters.cpp', 'EqCascade.cpp', 'EffectsCalculator.cpp', 'HidFFB.cpp']:
         text = (ROOT / 'src' / name).read_text(encoding='utf-8')
         text = text.replace('#include "hid_device.h"', '')
+        text = text.replace('#include "utils.hpp"', '')
         parts.append(text)
     axis = (ROOT / 'src/ffb_task.cpp').read_text(encoding='utf-8')
     parts.append(axis[axis.index('class ODriveLocalAxis :'):axis.index('// s_hidffb e s_axis_raw já declarados')])

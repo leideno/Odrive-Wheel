@@ -1,6 +1,8 @@
 #ifndef __ENCODER_HPP
 #define __ENCODER_HPP
 
+#include <atomic>
+
 class Encoder;
 
 #include <board.h> // needed for arm_math.h
@@ -12,6 +14,10 @@ class Encoder;
 
 class Encoder : public ODriveIntf::EncoderIntf {
 public:
+    static_assert(std::atomic<float>::is_always_lock_free,
+                  "FFB encoder snapshots must be lock-free in the control loop");
+    static_assert(std::atomic<uint32_t>::is_always_lock_free,
+                  "FFB encoder snapshot sequence must be lock-free");
     static constexpr uint32_t MODE_FLAG_ABS = 0x100;
     static constexpr std::array<float, 6> hall_edge_defaults = 
         {0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f};
@@ -85,6 +91,45 @@ public:
     int32_t hall_model(float internal_pos);
     bool update();
 
+    float get_ffb_pos_turns_snapshot() const {
+        return ffb_pos_turns_snapshot_.load(std::memory_order_relaxed);
+    }
+
+    float get_ffb_vel_estimate_snapshot() const {
+        return ffb_vel_estimate_snapshot_.load(std::memory_order_relaxed);
+    }
+
+    void get_ffb_motion_snapshot(float& position_turns,
+                                 float& velocity_turns_per_second) const {
+        for (;;) {
+            const uint32_t sequence_before =
+                ffb_motion_snapshot_sequence_.load(std::memory_order_acquire);
+            if (sequence_before & 1u) continue;
+
+            position_turns = ffb_pos_turns_snapshot_.load(std::memory_order_relaxed);
+            velocity_turns_per_second =
+                ffb_vel_estimate_snapshot_.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acq_rel);
+            const uint32_t sequence_after =
+                ffb_motion_snapshot_sequence_.load(std::memory_order_relaxed);
+            if (sequence_before == sequence_after) return;
+        }
+    }
+
+    void publish_ffb_motion_snapshot(float position_turns,
+                                     float velocity_turns_per_second) {
+        const uint32_t sequence =
+            ffb_motion_snapshot_sequence_.load(std::memory_order_relaxed);
+        ffb_motion_snapshot_sequence_.store(sequence + 1u,
+                                            std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        ffb_pos_turns_snapshot_.store(position_turns, std::memory_order_relaxed);
+        ffb_vel_estimate_snapshot_.store(velocity_turns_per_second,
+                                         std::memory_order_relaxed);
+        ffb_motion_snapshot_sequence_.store(sequence + 2u,
+                                            std::memory_order_release);
+    }
+
     TIM_HandleTypeDef* timer_;
     Stm32Gpio index_gpio_;
     Stm32Gpio hallA_gpio_;
@@ -99,6 +144,9 @@ public:
     bool index_found_ = false;
     bool is_ready_ = false;
     int32_t shadow_count_ = 0;
+    std::atomic<float> ffb_pos_turns_snapshot_{0.0f};
+    std::atomic<float> ffb_vel_estimate_snapshot_{0.0f};
+    std::atomic<uint32_t> ffb_motion_snapshot_sequence_{0};
     int32_t count_in_cpr_ = 0;
     float interpolation_ = 0.0f;
     OutputPort<float> phase_ = 0.0f;     // [rad]

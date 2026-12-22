@@ -74,6 +74,35 @@ int main() {
     constant.axisMagnitudes[0]=1;
     near(calc->calcComponentForce(&constant,calc->calcNonConditionEffectForce(&constant,0),axes,0),-5019);
 
+    // Fractional HID gains survive per-effect evaluation and accumulation.
+    calc->effects[0].type=FFB_EFFECT_CONSTANT;
+    calc->effects[0].state=1;
+    calc->effects[0].magnitude=1;
+    calc->effects[0].gain=128;
+    calc->effects[0].axisMagnitudes[0]=1;
+    calc->effects[1].type=FFB_EFFECT_CONSTANT;
+    calc->effects[1].state=1;
+    calc->effects[1].magnitude=1;
+    calc->effects[1].gain=128;
+    calc->effects[1].axisMagnitudes[0]=1;
+    calc->setActive(true);
+    calc->calculateEffects(axes);
+    assert(axis.getMetrics()->torque==-1);
+    calc->setActive(false);
+    calc->effects[0].state=0;
+    calc->effects[0].type=FFB_EFFECT_NONE;
+    calc->effects[1].state=0;
+    calc->effects[1].type=FFB_EFFECT_NONE;
+
+    // The periodic sine path uses the table-sine helper at quarter phase.
+    FFB_Effect sine;
+    sine.type=FFB_EFFECT_SINE;
+    sine.magnitude=500;
+    sine.gain=255;
+    sine.period=100;
+    sine.phase=9000;
+    near((int32_t)calc->calcNonConditionEffectForce(&sine,0),500);
+
     testTick=100;
     configure(hid,FFB_EFFECT_CONSTANT,100);
     calc->effects[0].magnitude=1000;
@@ -236,6 +265,29 @@ int main() {
         local.setEffectTorque(100000);
         assert(std::abs(local.getMetrics()->torque)==32767);
     }
+    // Endstop damping resists motion into the stop, but releases immediately
+    // when the wheel reverses toward center, on both sides.
+    ODriveLocalAxis oneWay;
+    oneWay.endstopStrength_=0;
+    oneWay.endstopDamper_=10;
+    oneWay.getMetrics()->posDegrees=460;
+    oneWay.getMetrics()->speed=100;
+    oneWay.calculateAxisEffects(true);
+    oneWay.setEffectTorque(0);
+    assert(oneWay.getMetrics()->torque<0);
+    oneWay.getMetrics()->speed=-100;
+    oneWay.calculateAxisEffects(true);
+    oneWay.setEffectTorque(0);
+    assert(oneWay.getMetrics()->torque==0);
+    oneWay.getMetrics()->posDegrees=-460;
+    oneWay.getMetrics()->speed=-100;
+    oneWay.calculateAxisEffects(true);
+    oneWay.setEffectTorque(0);
+    assert(oneWay.getMetrics()->torque>0);
+    oneWay.getMetrics()->speed=100;
+    oneWay.calculateAxisEffects(true);
+    oneWay.setEffectTorque(0);
+    assert(oneWay.getMetrics()->torque==0);
     hid.ffb_control(0x08);
     configure(hid,FFB_EFFECT_CONSTANT);
     calc->effects[0].magnitude=1000;

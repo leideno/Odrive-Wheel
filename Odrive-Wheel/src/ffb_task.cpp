@@ -10,6 +10,7 @@
 #include <vector>
 #include <cmath>
 #include <cstring>
+#include <atomic>
 
 #include "HidFFB.h"
 #include "EffectsCalculator.h"
@@ -19,6 +20,7 @@
 #include "Filters.h"       // Biquad — post-filter do axisInertia (parity upstream)
 #include "ffb_defs.h"
 #include "cmsis_os.h"
+#include "core_cm4.h"
 #include "tusb.h"
 
 #include "odrive_bridge.h"
@@ -48,6 +50,26 @@ static volatile uint32_t s_diag_hidout_other = 0;
 static volatile uint32_t s_diag_hidget = 0;
 static volatile uint32_t s_diag_set_eff_torque = 0;
 static volatile int32_t  s_diag_last_torque_int32 = 0;
+
+static_assert(std::atomic<uint32_t>::is_always_lock_free,
+              "FFB cycle diagnostics must be lock-free");
+static std::atomic<uint32_t> s_ffb_loop_cycles_max{0};
+static std::atomic<uint32_t> s_ffb_calc_cycles_max{0};
+
+static void ffb_update_cycles_max(std::atomic<uint32_t>& maximum, uint32_t value) {
+    uint32_t current = maximum.load(std::memory_order_relaxed);
+    while (value > current &&
+           !maximum.compare_exchange_weak(current, value,
+                                          std::memory_order_relaxed,
+                                          std::memory_order_relaxed)) {
+    }
+}
+
+static void ffb_enable_cycle_counter() {
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CYCCNT = 0;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
 
 // -------------------- ODriveLocalAxis --------------------
 // Implementa Axis do OpenFFBoard mapeando pra axes[0] via odrive_bridge_*.
@@ -217,7 +239,7 @@ public:
         // DAMP_RATIO=1.0 — direto: esdamp=N → multiplier=N. esdamp=100 satura o
         // canal a partir de ~330°/s (agressivo). esdamp=15 (default) é leve:
         // ~28% saturação a 600°/s — segura bouncing sem travar o volante.
-        if (endstopStrength_ != 0) {
+        if (endstopStrength_ != 0 || endstopDamper_ != 0) {
             const float halfRange       = rangeDegrees_ / 2.0f;
             const float SPRING_GAIN     = 25.0f;
             const float DAMP_RATIO      = 1.0f;
@@ -225,18 +247,26 @@ public:
             const float speed           = metrics_.speed;
 
             float spring = 0.0f;
+            float damper = 0.0f;
             bool inOvershoot = false;
 
             if (pos > halfRange) {
-                spring = -(pos - halfRange) * (float)endstopStrength_ * SPRING_GAIN;
+                float overshoot = pos - halfRange;
+                spring = -overshoot * (float)endstopStrength_ * SPRING_GAIN;
+                if (speed > 0.0f) {
+                    damper = -speed * (float)endstopDamper_ * DAMP_RATIO;
+                }
                 inOvershoot = true;
             } else if (pos < -halfRange) {
-                spring = (-pos - halfRange) * (float)endstopStrength_ * SPRING_GAIN;
+                float overshoot = -pos - halfRange;
+                spring = overshoot * (float)endstopStrength_ * SPRING_GAIN;
+                if (speed < 0.0f) {
+                    damper = -speed * (float)endstopDamper_ * DAMP_RATIO;
+                }
                 inOvershoot = true;
             }
 
             if (inOvershoot) {
-                float damper = -speed * (float)endstopDamper_ * DAMP_RATIO;
                 float force = spring + damper;
                 if (force >  32767.0f) force =  32767.0f;
                 if (force < -32767.0f) force = -32767.0f;
@@ -248,7 +278,9 @@ public:
     metric_t *getMetrics() override { return &metrics_; }
 
     void update() {
-        float turns = odrive_bridge_get_pos_turns();
+        float turns;
+        float velocity_turns_per_second;
+        odrive_bridge_get_motion_snapshot(&turns, &velocity_turns_per_second);
         // zeroOffset_ é a posição (em graus) capturada na última chamada de
         // axis.zeroenc!. Subtraindo aqui, todo o pipeline downstream (pos_f,
         // pos_scaled_16b, metrics_.posDegrees, endstops, speed/accel)
@@ -280,7 +312,7 @@ public:
         // chiado no motor. Com a PLL como fonte, encoder.config.bandwidth vira
         // o knob real de ruído/latência dos efeitos de velocidade (damper/
         // friction/inertia — axis e jogo).
-        float new_speed = odrive_bridge_get_vel_estimate() * 360.0f;
+        float new_speed = velocity_turns_per_second * 360.0f;
         // Accel: UMA derivada da velocidade já filtrada pela PLL, mais um
         // low-pass de 1ª ordem (~100 Hz @ 1 kHz) pra suavizar os degraus
         // residuais da PLL antes de multiplicar pelos gains de inertia.
@@ -402,11 +434,16 @@ extern "C" void ffb_set_vbus_divider(int v);
 // -------------------- FFB task --------------------
 static void ffb_thread(void *arg) {
     (void)arg;
+    ffb_enable_cycle_counter();
     const uint32_t period_ms = 1; // 1 kHz
     uint32_t tick = osKernelSysTick();
     while (true) {
+        const uint32_t loop_start_cycles = DWT->CYCCNT;
+        const uint32_t calc_start_cycles = DWT->CYCCNT;
         s_axis_raw->update();
         s_effects_calc->calculateEffects(s_axes_vec);
+        ffb_update_cycles_max(s_ffb_calc_cycles_max,
+                              DWT->CYCCNT - calc_start_cycles);
 
         // Sample bus currents/voltage at 1kHz, track extremes.
         {
@@ -478,6 +515,8 @@ static void ffb_thread(void *arg) {
             tud_hid_report(1, ((uint8_t*)&rpt) + 1, sizeof(rpt) - 1);
         }
 
+        ffb_update_cycles_max(s_ffb_loop_cycles_max,
+                              DWT->CYCCNT - loop_start_cycles);
         osDelayUntil(&tick, period_ms);
     }
 }
@@ -853,6 +892,16 @@ extern "C" int32_t  ffb_diag_last_torque(void)    { return s_diag_last_torque_in
 extern "C" int      ffb_diag_active_effects(void) { return ffb_count_active_effects(); }
 extern "C" float    ffb_diag_pending_torque(void) { return s_axis_raw ? s_axis_raw->getMetrics()->torque / (float)0x7FFF * (s_axis_raw->maxTorque_Nm_ * s_axis_raw->fxRatio_) : 0.0f; }
 extern "C" int      ffb_diag_ffb_active_flag(void){ return (s_hidffb && s_hidffb->getFfbActive()) ? 1 : 0; }
+extern "C" uint32_t ffb_diag_loop_cycles_max(void) {
+    return s_ffb_loop_cycles_max.load(std::memory_order_relaxed);
+}
+extern "C" uint32_t ffb_diag_calc_cycles_max(void) {
+    return s_ffb_calc_cycles_max.load(std::memory_order_relaxed);
+}
+extern "C" void ffb_diag_reset_perf(void) {
+    s_ffb_loop_cycles_max.store(0, std::memory_order_relaxed);
+    s_ffb_calc_cycles_max.store(0, std::memory_order_relaxed);
+}
 
 // EQ por banda — bridge pro cmd_table.cpp. Band: 0=GRIP, 1=CHASSIS, 2=ROAD.
 // Set vai pros dois axes (mesma config). Get lê do axis 0 (canônico).

@@ -23,6 +23,7 @@
 #include "Axis.h"
 #include "ledEffects.h"
 #include "eeprom_addresses.h"  // ADR_FFB_*
+#include "utils.hpp"
 
 
 #define EFFECT_STATE_INACTIVE 0
@@ -197,9 +198,10 @@ void EffectsCalculator::calculateEffects(std::vector<std::unique_ptr<Axis>> &axe
 		return;
 	}
 
-	int32_t force = 0;
+	float force = 0.0f;
 	int axisCount = axes.size();
-	int32_t forces[MAX_AXIS] = {0};
+	float forces[MAX_AXIS] = {0.0f};
+	const float globalGainScale = (float)global_gain / 255.0f;
 
 	for (uint8_t i = 0; i < effects_stats.size(); i++)
 	{
@@ -220,9 +222,10 @@ void EffectsCalculator::calculateEffects(std::vector<std::unique_ptr<Axis>> &axe
 
 		for(uint8_t axis=0 ; axis < axisCount ; axis++) // Calculate effects for all axes
 		{
-			int32_t axisforce = calcComponentForce(effect, force, axes, axis);
-			calcStatsEffectType(effect->type, axisforce,axis);
-			forces[axis] += axisforce; // Do not clip yet to allow effects to subtract force correctly. Will not overflow as maxeffects * 0x7fff is less than int32 range
+			float axisforce = calcComponentForce(effect, force, axes, axis);
+			const float scaledForce = axisforce * globalGainScale;
+			calcStatsEffectType(effect->type, (int32_t)scaledForce, axis);
+			forces[axis] += scaledForce;
 		}
 	}
 
@@ -233,8 +236,8 @@ void EffectsCalculator::calculateEffects(std::vector<std::unique_ptr<Axis>> &axe
 		// ANTES do clip — assim o realce de uma banda pode levar a saída pro
 		// teto do int16 e o clip fica responsável por limitar. Em flat
 		// (default 0 dB em todas) o EqCascade retorna in direto, sem custo.
-		float eq_out = eq_[i].process((float)forces[i]);
-		int32_t force = clip<int32_t, int32_t>((int32_t)eq_out, -0x7fff, 0x7fff); // Clip
+		float eq_out = eq_[i].process(forces[i]);
+		int32_t force = (int32_t)clip<float, float>(eq_out, -32767.0f, 32767.0f);
 		axes[i]->setEffectTorque(force);
 	}
 
@@ -245,19 +248,19 @@ void EffectsCalculator::calculateEffects(std::vector<std::unique_ptr<Axis>> &axe
  * Calculates forces from a non conditional effect
  * Periodic and constant effects
  */
-int32_t EffectsCalculator::calcNonConditionEffectForce(FFB_Effect *effect, uint32_t now_ms) {
-	int32_t force_vector = 0;
-	int32_t magnitude = effect->magnitude;
+float EffectsCalculator::calcNonConditionEffectForce(FFB_Effect *effect, uint32_t now_ms) {
+	float force_vector = 0.0f;
+	float magnitude = (float)effect->magnitude;
 
 	// If using an envelope modulate the magnitude based on time
 	if(effect->useEnvelope){
-		magnitude = getEnvelopeMagnitude(effect, now_ms);
+		magnitude = (float)getEnvelopeMagnitude(effect, now_ms);
 	}
 	switch (effect->type){
 
 	case FFB_EFFECT_CONSTANT:
 	{ // Constant force is just the force
-		force_vector = (int32_t)magnitude;
+		force_vector = magnitude;
 		break;
 	}
 
@@ -275,8 +278,9 @@ int32_t EffectsCalculator::calcNonConditionEffectForce(FFB_Effect *effect, uint3
 		} else if (elapsed_time <= 0.0f) {
 			force_vector = effect->startLevel;
 		} else {
-			force_vector = (int32_t)effect->startLevel +
-			               (int32_t)((elapsed_time * (float)(effect->endLevel - effect->startLevel)) / (float)duration);
+			float progress = (float)elapsed_time / (float)duration;
+			force_vector = (float)effect->startLevel +
+			               ((float)effect->endLevel - (float)effect->startLevel) * progress;
 		}
 		break;
 	}
@@ -304,16 +308,16 @@ int32_t EffectsCalculator::calcNonConditionEffectForce(FFB_Effect *effect, uint3
 			force_vector = effect->offset + sqr;
 		} else if (effect->type == FFB_EFFECT_TRIANGLE) {
 			float tri = (phase_norm < 0.5f) ? (4.0f * phase_norm - 1.0f) : (3.0f - 4.0f * phase_norm);
-			force_vector = (int32_t)(effect->offset + tri * (float)magnitude);
+			force_vector = effect->offset + tri * magnitude;
 		} else if (effect->type == FFB_EFFECT_SAWTOOTHUP) {
 			float saw = 2.0f * phase_norm - 1.0f;
-			force_vector = (int32_t)(effect->offset + saw * (float)magnitude);
+			force_vector = effect->offset + saw * magnitude;
 		} else if (effect->type == FFB_EFFECT_SAWTOOTHDOWN) {
 			float saw = 1.0f - 2.0f * phase_norm;
-			force_vector = (int32_t)(effect->offset + saw * (float)magnitude);
+			force_vector = effect->offset + saw * magnitude;
 		} else if (effect->type == FFB_EFFECT_SINE) {
-			float sine = sinf(2.0f * (float)M_PI * phase_norm) * (float)magnitude;
-			force_vector = (int32_t)(effect->offset + sine);
+			float sine = our_arm_sin_f32(2.0f * (float)M_PI * phase_norm) * magnitude;
+			force_vector = effect->offset + sine;
 		}
 		break;
 	}
@@ -322,7 +326,7 @@ int32_t EffectsCalculator::calcNonConditionEffectForce(FFB_Effect *effect, uint3
 		break;
 	}
 
-	return (force_vector * effect->gain) / 255;
+	return force_vector * ((float)effect->gain / 255.0f);
 }
 
 
@@ -331,15 +335,16 @@ int32_t EffectsCalculator::calcNonConditionEffectForce(FFB_Effect *effect, uint3
  * Calculates the force of an effect
  */
 
-int32_t EffectsCalculator::calcComponentForce(FFB_Effect *effect, int32_t forceVector, std::vector<std::unique_ptr<Axis>> &axes, uint8_t axis)
+float EffectsCalculator::calcComponentForce(FFB_Effect *effect, float forceVector, std::vector<std::unique_ptr<Axis>> &axes, uint8_t axis)
 {
-	int32_t result_torque = 0;
+	float result_torque = 0.0f;
 //	uint16_t direction;
 	uint8_t con_idx = effect->useSingleCondition? 0 : axis; // condition block index
 
 	metric_t *metrics = axes[axis]->getMetrics();
 
 	float angle_ratio = effect->axisMagnitudes[axis];
+	const float effectGainScale = (float)effect->gain / 255.0f;
 
 	switch (effect->type)
 	{
@@ -369,7 +374,7 @@ int32_t EffectsCalculator::calcComponentForce(FFB_Effect *effect, int32_t forceV
 	case FFB_EFFECT_SPRING:
 	{
 		float pos = metrics->pos_scaled_16b;
-		result_torque -= calcConditionEffectForce(effect, pos, gain.spring, con_idx, scaler.spring, angle_ratio);
+		result_torque -= effectGainScale * calcConditionEffectForce(effect, pos, gain.spring, con_idx, scaler.spring, angle_ratio);
 		break;
 	}
 
@@ -392,7 +397,7 @@ int32_t EffectsCalculator::calcComponentForce(FFB_Effect *effect, int32_t forceV
 
 		int16_t offset = effect->conditions[con_idx].cpOffset;
 		int16_t deadBand = effect->conditions[con_idx].deadBand;
-		int32_t force = 0;
+		float force = 0.0f;
 
 		float speedRampupCeil = speedRampupPct();
 
@@ -407,26 +412,29 @@ int32_t EffectsCalculator::calcComponentForce(FFB_Effect *effect, int32_t forceV
 			if (fabs (speed) < speedRampupCeil) {								// if speed in the range to rampup we apply a sinus curbe to ramup
 
 				float phaseRad = M_PI * ((fabs (speed) / speedRampupCeil) - 0.5);// we start to compute the normalized angle (speed / normalizedSpeed@5%) and translate it of -1/2PI to translate sin on 1/2 periode
-				rampupFactor = ( 1 + sin(phaseRad ) ) / 2;						// sin value is -1..1 range, we translate it to 0..2 and we scale it by 2
+				rampupFactor = (1.0f + our_arm_sin_f32(phaseRad)) / 2.0f;
 
 			}
 
 			int8_t sign = speed >= 0 ? 1 : -1;
 			uint16_t coeff = speed < 0 ? effect->conditions[con_idx].negativeCoefficient : effect->conditions[con_idx].positiveCoefficient;
-			force = coeff * rampupFactor * sign;
+			force = (float)coeff * rampupFactor * sign;
 
 			//if there is a saturation, used it to clip result
 			if (effect->conditions[con_idx].negativeSaturation !=0 || effect->conditions[con_idx].positiveSaturation !=0) {
-				force = clip<int32_t, int32_t>(force, -effect->conditions[con_idx].negativeSaturation, effect->conditions[con_idx].positiveSaturation);
+				force = clip<float, float>(force,
+				                           (float)-effect->conditions[con_idx].negativeSaturation,
+				                           (float)effect->conditions[con_idx].positiveSaturation);
 			}
 
 			// Bug 4: guarda nullptr no biquad — evita HardFault quando jogo
 			// reconfigura efeito sem set_filters ter alocado o filtro do slot.
-			int32_t force_raw = (((gain.friction + 1) * force) >> 8) * angle_ratio * scaler.friction;
+			const float frictionGain = gain.friction == 0 ? 0.0f : (float)(gain.friction + 1) / 256.0f;
+			float force_raw = frictionGain * force * angle_ratio * scaler.friction;
 			if (effect->filter[axis] != nullptr) {
-				result_torque -= effect->filter[axis]->process(force_raw);
+				result_torque -= effectGainScale * effect->filter[axis]->process(force_raw);
 			} else {
-				result_torque -= force_raw;
+				result_torque -= effectGainScale * force_raw;
 			}
 		}
 
@@ -437,11 +445,11 @@ int32_t EffectsCalculator::calcComponentForce(FFB_Effect *effect, int32_t forceV
 
 		float speed = metrics->speed * INTERNAL_SCALER_DAMPER;
 		// Bug 4: guarda nullptr no biquad
-		int32_t force_raw = calcConditionEffectForce(effect, speed, gain.damper, con_idx, scaler.damper, angle_ratio);
+		float force_raw = calcConditionEffectForce(effect, speed, gain.damper, con_idx, scaler.damper, angle_ratio);
 		if (effect->filter[axis] != nullptr) {
-			result_torque -= effect->filter[axis]->process(force_raw);
+			result_torque -= effectGainScale * effect->filter[axis]->process(force_raw);
 		} else {
-			result_torque -= force_raw;
+			result_torque -= effectGainScale * force_raw;
 		}
 
 		break;
@@ -451,11 +459,11 @@ int32_t EffectsCalculator::calcComponentForce(FFB_Effect *effect, int32_t forceV
 	{
 		float accel = metrics->accel * INTERNAL_SCALER_INERTIA;
 		// Bug 4: guarda nullptr no biquad
-		int32_t force_raw = calcConditionEffectForce(effect, accel, gain.inertia, con_idx, scaler.inertia, angle_ratio);
+		float force_raw = calcConditionEffectForce(effect, accel, gain.inertia, con_idx, scaler.inertia, angle_ratio);
 		if (effect->filter[axis] != nullptr) {
-			result_torque -= effect->filter[axis]->process(force_raw);
+			result_torque -= effectGainScale * effect->filter[axis]->process(force_raw);
 		} else {
-			result_torque -= force_raw;
+			result_torque -= effectGainScale * force_raw;
 		}
 
 		break;
@@ -465,12 +473,7 @@ int32_t EffectsCalculator::calcComponentForce(FFB_Effect *effect, int32_t forceV
 		// Unsupported effect
 		break;
 	}
-	// Waveforms already receive their HID gain in calcNonConditionEffectForce.
-	// Conditions must receive it too, after their filters, exactly once.
-	if (effect->type >= FFB_EFFECT_SPRING && effect->type <= FFB_EFFECT_FRICTION) {
-		result_torque = (int32_t)((int64_t)result_torque * effect->gain / 255);
-	}
-	return (result_torque * global_gain) / 255; // Apply global gain
+	return result_torque;
 }
 
 float EffectsCalculator::speedRampupPct() {
@@ -483,12 +486,12 @@ float EffectsCalculator::speedRampupPct() {
  * Takes care of deadband and offsets and scalers
  * Gain of 255 = 1x. Prescale with scale factor
  */
-int32_t EffectsCalculator::calcConditionEffectForce(FFB_Effect *effect, float  metric, uint8_t gain,
+float EffectsCalculator::calcConditionEffectForce(FFB_Effect *effect, float  metric, uint8_t gain,
 										 uint8_t idx, float scale, float angle_ratio)
 {
 	int16_t offset = effect->conditions[idx].cpOffset;
 	int16_t deadBand = effect->conditions[idx].deadBand;
-	int32_t force = 0;
+	float force = 0.0f;
 	float gainfactor = (float)(gain+1) / 256.0;
 
 	// Effect is only active outside deadband + offset
@@ -510,8 +513,8 @@ int32_t EffectsCalculator::calcConditionEffectForce(FFB_Effect *effect, float  m
 		if (posSat == 0 && effect->conditions[idx].positiveCoefficient != 0) posSat = 0x7FFF;
 		if (negSat == 0 && effect->conditions[idx].negativeCoefficient != 0) negSat = 0x7FFF;
 
-		force = clip<int32_t, int32_t>((coefficient * gainfactor * scale * (float)(metric)),
-										-negSat, posSat);
+		force = clip<float, float>(coefficient * gainfactor * scale * metric,
+		                           (float)-negSat, (float)posSat);
 	}
 
 

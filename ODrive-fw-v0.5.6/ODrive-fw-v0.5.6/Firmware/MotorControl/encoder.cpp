@@ -260,6 +260,8 @@ void Encoder::check_pre_calibrated() {
 
 // Function that sets the current encoder count to a desired 32-bit value.
 void Encoder::set_linear_count(int32_t count) {
+    const int32_t cpr = config_.cpr > 0 ? config_.cpr : 10000;
+    const float position_turns = (float)count / (float)cpr;
     // Disable interrupts to make a critical section to avoid race condition
     uint32_t prim = cpu_enter_critical();
 
@@ -267,6 +269,10 @@ void Encoder::set_linear_count(int32_t count) {
     shadow_count_ = count;
     pos_estimate_counts_ = (float)count;
     tim_cnt_sample_ = count;
+    publish_ffb_motion_snapshot(
+        position_turns,
+        ffb_vel_estimate_snapshot_.load(std::memory_order_relaxed)
+    );
 
     //Write hardware last
     timer_->Instance->CNT = count;
@@ -1127,6 +1133,11 @@ bool Encoder::update() {
     // Outputs from Encoder for Controller
     pos_estimate_ = pos_estimate_counts_ / (float)config_.cpr;
     vel_estimate_ = vel_estimate_counts_ / (float)config_.cpr;
+    const int32_t ffb_cpr = config_.cpr > 0 ? config_.cpr : 10000;
+    publish_ffb_motion_snapshot(
+        (float)shadow_count_ / (float)ffb_cpr,
+        vel_estimate_counts_ / (float)ffb_cpr
+    );
     
     // TODO: we should strictly require that this value is from the previous iteration
     // to avoid spinout scenarios. However that requires a proper way to reset

@@ -59,12 +59,14 @@ extern "C" void odrive_bridge_start_enc_thread(void) {
 }
 
 extern "C" float odrive_bridge_get_pos_turns(void) {
-    // shadow_count_ é int32 acumulado pelo axis thread (não wrappa em 16-bit
-    // como o timer CNT direto). turns = shadow_count / cpr.
-    int32_t cnt = axes[0].encoder_.shadow_count_;
-    int32_t cpr = axes[0].encoder_.config_.cpr;
-    if (cpr <= 0) cpr = 10000;
-    return (float)cnt / (float)cpr;
+    return axes[0].encoder_.get_ffb_pos_turns_snapshot();
+}
+
+extern "C" void odrive_bridge_get_motion_snapshot(
+    float* position_turns, float* velocity_turns_per_second) {
+    if (position_turns == nullptr || velocity_turns_per_second == nullptr) return;
+    axes[0].encoder_.get_ffb_motion_snapshot(*position_turns,
+                                             *velocity_turns_per_second);
 }
 
 extern "C" void odrive_bridge_set_input_torque(float nm) {
@@ -90,7 +92,7 @@ extern "C" int   odrive_bridge_motor_is_armed(void)  { return axes[0].motor_.is_
 // não ter valor se ainda nem rodou um ciclo do controller — raro mas
 // possível durante boot).
 extern "C" float odrive_bridge_get_vel_estimate(void) {
-    return axes[0].encoder_.vel_estimate_.any().value_or(0.0f);
+    return axes[0].encoder_.get_ffb_vel_estimate_snapshot();
 }
 extern "C" float odrive_bridge_get_iq_measured(void) {
     return axes[0].motor_.current_control_.Iq_measured_;
