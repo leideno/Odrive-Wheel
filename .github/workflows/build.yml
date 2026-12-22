@@ -39,7 +39,14 @@ jobs:
         python3 interface_generator_stub.py --definitions odrive-interface.yaml --generate-endpoints ODrive --template fibre-cpp/endpoints_template.j2 --output autogen/endpoints.hpp
         python3 interface_generator_stub.py --definitions odrive-interface.yaml --template fibre-cpp/type_info_template.j2 --output autogen/type_info.hpp
 
-    # 4. Build the firmware using Make
+    # 4. Run source-contract and native FFB regression tests
+    - name: Run firmware regressions
+      working-directory: ./Odrive-Wheel
+      run: |
+        python3 tests/test_firmware_safety_contract.py
+        python3 tests/test_forge_v108.py --compiler g++
+
+    # 5. Build the firmware using Make
     - name: Build Firmware
       working-directory: ./Odrive-Wheel
       run: |
@@ -57,7 +64,7 @@ jobs:
           exit 1
         fi
 
-    # 5. Upload build log if something failed
+    # 6. Upload build log if something failed
     - name: Upload build log
       if: failure()
       uses: actions/upload-artifact@v4
@@ -65,7 +72,7 @@ jobs:
         name: odrive-wheel-build-log
         path: ./Odrive-Wheel/build.log
 
-    # 6. Upload the compiled binary as an artifact
+    # 7. Upload the compiled binary as an artifact
     - name: Upload Firmware Artifact
       uses: actions/upload-artifact@v4
       with:

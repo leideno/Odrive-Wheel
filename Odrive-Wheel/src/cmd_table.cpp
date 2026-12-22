@@ -1031,6 +1031,30 @@ static int h_sys_fxtest(uint8_t, CmdType t, const char*, char *r, size_t s) {
     return 0;
 }
 
+extern uint32_t ffb_diag_loop_cycles_max(void);
+extern uint32_t ffb_diag_calc_cycles_max(void);
+extern void ffb_diag_reset_perf(void);
+
+static int h_sys_ffbcycles(uint8_t, CmdType t, const char*, char *r, size_t s) {
+    if (t != CMD_TYPE_GET) return -1;
+    snprintf(r, s, "C=%lu L=%lu cycles",
+             (unsigned long)ffb_diag_calc_cycles_max(),
+             (unsigned long)ffb_diag_loop_cycles_max());
+    return 0;
+}
+
+static int h_sys_ffbperf(uint8_t, CmdType t, const char*, char *r, size_t s) {
+    if (t == CMD_TYPE_EXEC) {
+        ffb_diag_reset_perf();
+    } else if (t != CMD_TYPE_GET) {
+        return -1;
+    }
+    snprintf(r, s, "C=%lu L=%lu cycles",
+             (unsigned long)ffb_diag_calc_cycles_max(),
+             (unsigned long)ffb_diag_loop_cycles_max());
+    return 0;
+}
+
 // ======================== Tabela ============================================
 
 // Metadados de classe — usados pelo cmdparser pra responder os meta-commands
@@ -1174,6 +1198,8 @@ const CmdEntry cmdtable[] = {
     { "sys",   "mteeprom",     h_sys_mteeprom },      // MT6835 persiste register map (aguardar 6 s!)
     { "sys",   "mtstatus",     h_sys_mtstatus },      // MT6835 boot/warnings/auto-cal
     { "sys",   "fxtest",       h_sys_fxtest },
+    { "sys",   "ffbcycles",    h_sys_ffbcycles },
+    { "sys",   "ffbperf",      h_sys_ffbperf },
 
     // odrv.* (read-only; Configurator não escreve hardware aqui)
     { "odrv",  "vbus",         h_odrv_vbus },
